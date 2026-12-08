@@ -1,0 +1,429 @@
+---
+import Admin from '@/layouts/Admin.astro';
+import { createContext, requireAuth } from '@/lib/context';
+import { hasPermission } from '@/lib/auth';
+import { canUseContentEditor } from '@/lib/admin-auth';
+import { desc, eq, and, getTableColumns } from 'drizzle-orm';
+import { schema } from '@/db';
+import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
+import { applyFilterSafely } from '@/lib/plugin';
+import { escapeHtml, safeJsonForScript } from '@/lib/escape';
+import { formatDateTimeLocal } from '@/lib/timezone';
+import EditorScript from '@/components/admin/EditorScript.astro';
+
+const ctx = await createContext(Astro.locals, Astro.request);
+const authCheck = requireAuth(ctx);
+if (authCheck) return authCheck;
+
+const { db, options, urls, user, csrfToken } = ctx;
+const isEditor = hasPermission(user!.group || 'visitor', 'editor');
+
+// Writing a post requires at least the contributor role. Subscribers and
+// visitors must never reach the editor: it renders the full contents row
+// (body, password, custom fields) of whatever cid is requested. The
+// administrator-only surfaces below (visibility, password, review status)
+// stay gated by `isEditor`.
+if (!canUseContentEditor(user!, null)) {
+  return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+}
+
+// Check if editing existing post
+const cid = Astro.url.searchParams.get('cid');
+type ContentRow = typeof schema.contents.$inferSelect;
+type MetaRow = typeof schema.metas.$inferSelect;
+interface PostAttachmentItem { cid: number; title: string | null; url: string; size: number; isImage: boolean; }
+let post: ContentRow | null = null;
+let permalinkCategory: string | null = null;
+let isEdit = false;
+let postCategories: number[] = [];
+let postTags: string[] = [];
+let customFields: { name: string; type: string; value: string }[] = [];
+let categories: MetaRow[] = [];
+let attachments: PostAttachmentItem[] = [];
+
+const cidNum = cid ? parseInt(cid, 10) : 0;
+if (cidNum > 0) {
+  const [postRows, batchRels, batchTagRows, batchFieldRows, categoryRows, attachmentRows] = await db.batch([
+    db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+      .from(schema.contents).where(eq(schema.contents.cid, cidNum)).limit(1),
+    db.select({ mid: schema.relationships.mid }).from(schema.relationships)
+      .where(eq(schema.relationships.cid, cidNum)),
+    db.select({ name: schema.metas.name }).from(schema.metas)
+      .innerJoin(schema.relationships, eq(schema.metas.mid, schema.relationships.mid))
+      .where(and(eq(schema.relationships.cid, cidNum), eq(schema.metas.type, 'tag'))),
+    db.select().from(schema.fields).where(eq(schema.fields.cid, cidNum)),
+    db.select().from(schema.metas)
+      .where(eq(schema.metas.type, 'category'))
+      .orderBy(schema.metas.order),
+    db.select().from(schema.contents)
+      .where(and(eq(schema.contents.type, 'attachment'), eq(schema.contents.parent, cidNum)))
+      .orderBy(schema.contents.created),
+  ]);
+  let rels = batchRels;
+  let tagRows = batchTagRows;
+  let fieldRows = batchFieldRows;
+  if (postRows[0]) {
+    const { category, ...row } = postRows[0];
+    post = row;
+    permalinkCategory = category;
+  }
+  // Row-level ownership: a contributor may only open their own drafts.
+  // Without this the page leaks another author's body/password to any
+  // contributor who guesses a cid, even though the write endpoint already
+  // refuses the same request.
+  if (post && !canUseContentEditor(user!, post)) {
+    return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+  }
+  if (post) {
+    if (post.type === 'page' || post.type === 'page_draft') {
+      if (!hasPermission(user!.group || 'visitor', 'editor')) {
+        return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+      }
+      return Astro.redirect(`/admin/write-page?cid=${post.cid}`);
+    }
+    // Attachments and revisions are not posts; only post rows belong here.
+    if (post.type !== 'post' && post.type !== 'post_draft') {
+      return new Response(ctx.i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
+    }
+  }
+  if (post?.type === 'post') {
+    const revision = await db.query.contents.findFirst({
+      where: and(eq(schema.contents.parent, post.cid), eq(schema.contents.type, 'revision')),
+      orderBy: [desc(schema.contents.modified), desc(schema.contents.cid)],
+    });
+    if (revision) {
+      post = { ...post, ...revision, cid: post.cid, type: 'revision' };
+      [rels, tagRows, fieldRows] = await Promise.all([
+        db.select({ mid: schema.relationships.mid }).from(schema.relationships).where(eq(schema.relationships.cid, revision.cid)),
+        db.select({ name: schema.metas.name }).from(schema.metas).innerJoin(schema.relationships, eq(schema.metas.mid, schema.relationships.mid)).where(and(eq(schema.relationships.cid, revision.cid), eq(schema.metas.type, 'tag'))),
+        db.select().from(schema.fields).where(eq(schema.fields.cid, revision.cid)),
+      ]);
+    }
+  }
+  categories = categoryRows;
+  if (post) {
+    isEdit = true;
+    postCategories = rels.map(r => r.mid);
+    postTags = tagRows.map(t => t.name || '');
+    customFields = fieldRows.map(f => ({
+      name: f.name,
+      type: f.type || 'str',
+      value: f.type === 'int' ? String(f.int_value || 0)
+           : f.type === 'float' ? String(f.float_value || 0)
+           : (f.str_value || ''),
+    }));
+    attachments = attachmentRows.map(row => {
+      let meta: Record<string, unknown> = {};
+      try { meta = JSON.parse(row.text || '{}'); } catch {}
+      return {
+        cid: row.cid,
+        title: row.title,
+        url: (meta.url as string) || '',
+        size: (meta.size as number) || 0,
+        isImage: ((meta.type as string) || '').startsWith('image/'),
+      };
+    });
+  }
+} else {
+  categories = await db.select().from(schema.metas)
+    .where(eq(schema.metas.type, 'category'))
+    .orderBy(schema.metas.order);
+}
+
+const isMarkdown = !post || (post.text && post.text.indexOf('<!--markdown-->') >= 0);
+
+// Build preview URL using permalink pattern
+const previewUrl = isEdit && post
+  ? buildPermalink({ ...post, category: permalinkCategory }, urls.siteUrl, options.permalinkPattern, undefined, options.timezone)
+  : '';
+const writePostHookExtra = { options, post, user, isEdit, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime };
+const writePostOptionHtml = await applyFilterSafely(ctx, 'admin:writePost:option', '', writePostHookExtra);
+const writePostAdvanceOptionHtml = await applyFilterSafely(ctx, 'admin:writePost:advanceOption', '', writePostHookExtra);
+const writePostBottomHtml = await applyFilterSafely(ctx, 'admin:writePost:bottom', '', writePostHookExtra);
+const t = ctx.i18n.t.bind(ctx.i18n);
+const formatAttachmentSize = (size: number): string => {
+  if (size < 1024) return `${size} ${t('admin.unit.bytes', {}, 'B')}`;
+  if (size < 1024 * 1024) return `${Math.ceil(size / 1024)} ${t('admin.unit.kilobytes', {}, 'KB')}`;
+  return `${(size / (1024 * 1024)).toFixed(1)} ${t('admin.unit.megabytes', {}, 'MB')}`;
+};
+const editorMessagesJson = safeJsonForScript({
+  bold: `${t('editor.bold', {}, 'Bold')} <strong> Ctrl+B`,
+  boldexample: t('editor.boldExample', {}, 'bold text'),
+  italic: `${t('editor.italic', {}, 'Italic')} <em> Ctrl+I`,
+  italicexample: t('editor.italicExample', {}, 'italic text'),
+  link: `${t('editor.link', {}, 'Link')} <a> Ctrl+L`,
+  linkdescription: t('editor.linkDescription', {}, 'Enter link description'),
+  quote: `${t('editor.quote', {}, 'Quote')} <blockquote> Ctrl+Q`,
+  quoteexample: t('editor.quoteExample', {}, 'quoted text'),
+  code: `${t('editor.code', {}, 'Code')} <pre><code> Ctrl+K`,
+  codeexample: t('editor.codeExample', {}, 'Enter code'),
+  image: `${t('editor.image', {}, 'Image')} <img> Ctrl+G`,
+  imagedescription: t('editor.imageDescription', {}, 'Enter image description'),
+  olist: `${t('editor.orderedList', {}, 'Numbered list')} <ol> Ctrl+O`,
+  ulist: `${t('editor.unorderedList', {}, 'Bulleted list')} <ul> Ctrl+U`,
+  litem: t('editor.listItem', {}, 'List item'),
+  heading: `${t('editor.heading', {}, 'Heading')} <h1>/<h2> Ctrl+H`,
+  headingexample: t('editor.headingExample', {}, 'heading text'),
+  hr: `${t('editor.horizontalRule', {}, 'Horizontal rule')} <hr> Ctrl+R`,
+  more: `${t('editor.more', {}, 'More separator')} <!--more--> Ctrl+M`,
+  undo: `${t('editor.undo', {}, 'Undo')} - Ctrl+Z`,
+  redo: `${t('editor.redo', {}, 'Redo')} - Ctrl+Y`,
+  redomac: `${t('editor.redoMac', {}, 'Redo')} - Ctrl+Shift+Z`,
+  fullscreen: `${t('editor.fullscreen', {}, 'Fullscreen')} - Ctrl+J`,
+  exitFullscreen: `${t('editor.exitFullscreen', {}, 'Exit fullscreen')} - Ctrl+E`,
+  fullscreenUnsupport: t('editor.fullscreenUnsupported', {}, 'This browser does not support fullscreen mode'),
+  imagedialog: `<p><b>${escapeHtml(t('editor.imageDialogTitle', {}, 'Insert image'))}</b></p><p>${escapeHtml(t('editor.imageDialogPrompt', {}, 'Enter the remote image URL below'))}</p>`,
+  linkdialog: `<p><b>${escapeHtml(t('editor.linkDialogTitle', {}, 'Insert link'))}</b></p><p>${escapeHtml(t('editor.linkDialogPrompt', {}, 'Enter the link URL below'))}</p>`,
+  ok: t('editor.ok', {}, 'OK'),
+  cancel: t('admin.action.cancel', {}, 'Cancel'),
+  help: t('editor.markdownHelp', {}, 'Markdown syntax help'),
+  compose: t('editor.compose', {}, 'Compose'),
+  preview: t('editor.preview', {}, 'Preview'),
+  fieldName: t('editor.fieldName', {}, 'Field name'),
+  stringType: t('admin.option.character', {}, 'String'),
+  integerType: t('admin.option.integer', {}, 'Integer'),
+  decimalType: t('admin.option.decimal', {}, 'Decimal'),
+  delete: t('admin.action.delete', {}, 'Delete'),
+  insertFile: t('editor.insertFile', {}, 'Click to insert file'),
+  uploadDrop: t('editor.uploadDrop', {}, 'Drop files here'),
+  chooseFileUpload: t('editor.chooseFileUpload', {}, 'or choose a file to upload'),
+  deleteFileConfirm: t('editor.deleteFileConfirm', { name: '{name}' }, 'Are you sure you want to delete the file {name}?'),
+  uploadFailed: t('editor.uploadFailed', {}, 'Upload failed'),
+  uploadFailedWithReason: t('editor.uploadFailedWithReason', { name: '{name}', reason: '{reason}' }, '{name} upload failed: {reason}'),
+});
+
+---
+<Admin
+  title={isEdit ? t('admin.form.editPost', {}, 'Edit post') : t('admin.form.newPost', {}, 'Write a new post')}
+  options={options}
+  urls={urls}
+  user={user}
+  activeMenu={isEdit ? 'manage-posts' : 'write-post'}
+  bodyClass="typecho-post-area"
+  pluginCtx={ctx}
+>
+  <form action="/api/admin/content" method="post" name="write_post">
+    <input type="hidden" name="_" value={csrfToken} />
+    <div class="col-mb-12 col-tb-9" role="main">
+      {isEdit && post.type === 'post_draft' && (
+        <cite class="edit-draft-notice">{t('admin.notice.editingDraft', {}, 'You are editing an unpublished draft.')}</cite>
+      )}
+
+      <p class="title">
+        <label for="title" class="sr-only">{t('admin.field.title', {}, 'Title')}</label>
+        <input type="text" id="title" name="title" autocomplete="off"
+          value={post?.title || ''} placeholder={t('admin.field.title', {}, 'Title')} class="w-100 text title" />
+      </p>
+
+      <p class="mono url-slug">
+        <label for="slug" class="sr-only">{t('admin.field.slug', {}, 'Slug')}</label>
+        <span id="preview-url">{isEdit ? previewUrl : ''}</span>
+        <input type="text" id="slug" name="slug" autocomplete="off"
+          value={post?.slug || ''} class="mono hidden" placeholder={isEdit ? String(post?.cid) : t('admin.description.autoGenerateSlug', {}, 'Leave blank to generate automatically')} />
+        <a href="#" id="edit-slug-btn" class="i-edit" title={t('admin.action.editSlug', {}, 'Edit slug')}></a>
+      </p>
+
+      <p>
+        <label for="text" class="sr-only">{t('admin.field.content', {}, 'Content')}</label>
+        <textarea style={`height: ${options.editorSize || 350}px`} autocomplete="off"
+          id="text" name="text" class="w-100 mono">{post?.text ? post.text.replace(/^<!--markdown-->/, '') : ''}</textarea>
+      </p>
+
+      {writePostBottomHtml && <Fragment set:html={writePostBottomHtml} />}
+
+      <p class="submit clearfix">
+        <span class="left">
+          <button type="button" id="btn-cancel-preview" class="btn">{t('admin.action.cancel', {}, 'Cancel')}</button>
+        </span>
+        <span class="right">
+          <input type="hidden" name="do" value={isEdit ? 'update' : 'create'} />
+          <input type="hidden" name="type" value="post" />
+          {isEdit && <input type="hidden" name="cid" value={String(post.cid)} />}
+          <button type="submit" formaction="/admin/content-preview" formmethod="post" formtarget="_blank" id="btn-preview" class="btn">{t('admin.action.preview', {}, 'Preview')}</button>
+          <button type="submit" name="status" value="draft" id="btn-save" class="btn">{t('admin.action.saveDraft', {}, 'Save draft')}</button>
+          <button type="submit" name="status" value="publish" class="btn primary" id="btn-submit">{t('admin.action.publish', {}, 'Publish')} {t('admin.field.post', {}, 'post')}</button>
+          {!isEditor && <span class="description">{t('admin.description.contributorReview', {}, 'Your post will be submitted for review.')}</span>}
+          {isMarkdown && <input type="hidden" name="markdown" value="1" />}
+        </span>
+      </p>
+    </div>
+
+    <div id="edit-secondary" class="col-mb-12 col-tb-3" role="complementary">
+      <ul class="typecho-option-tabs clearfix">
+         <li class="active w-50"><a href="#tab-advance">{t('admin.menu.settings', {}, 'Settings')}</a></li>
+         <li class="w-50"><a href="#tab-files" id="tab-files-btn">{t('admin.field.attachments', {}, 'Attachments')}</a></li>
+      </ul>
+
+      <div id="tab-advance" class="tab-content">
+        <section class="typecho-post-option category-option">
+           <label class="typecho-label">{t('admin.field.category', {}, 'Category')}</label>
+          <ul>
+            {categories.map((cat) => (
+              <li>
+                <input type="checkbox" id={`category-${cat.mid}`}
+                  value={String(cat.mid)} name="category[]"
+                  checked={postCategories.includes(cat.mid)} />
+                <label for={`category-${cat.mid}`}>{cat.name}</label>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        {writePostOptionHtml && <Fragment set:html={writePostOptionHtml} />}
+
+        <section class="typecho-post-option">
+           <label class="typecho-label">{t('admin.field.tags', {}, 'Tags')}</label>
+          <p><div data-tags-input data-tags-api="/api/admin/tags-suggest">
+            <input type="hidden" name="tags" value={postTags.join(',')} />
+          </div></p>
+        </section>
+
+        <section class="typecho-post-option">
+           <label for="schedule-date" class="typecho-label">{t('admin.field.date', {}, 'Publication date')}</label>
+          <p class="admin-date-actions">
+            <input type="datetime-local" id="schedule-date" name="date" data-site-timezone={options.timezone} value={post?.created ? formatDateTimeLocal(post.created, options.timezone) : ''} class="text" />
+             <button type="button" class="btn btn-xs" id="schedule-now">{t('admin.action.now', {}, 'Now')}</button>
+             <button type="button" class="btn btn-xs" onclick="this.form.date.value=''">{t('admin.action.clear', {}, 'Clear')}</button>
+          </p>
+           <small class="description">{t('admin.description.scheduleDate', {}, 'Leave blank to publish immediately; a future time schedules publication.')}</small>
+        </section>
+
+         <button type="button" id="advance-panel-btn" class="btn btn-xs">{t('admin.action.details', {}, 'Advanced options')} <i class="i-caret-down"></i></button>
+        <div id="advance-panel">
+          {isEditor && (
+            <section class="typecho-post-option visibility-option">
+               <label for="visibility" class="typecho-label">{t('admin.field.status', {}, 'Visibility')}</label>
+              <p>
+                <select id="visibility" name="visibility">
+                   <option value="publish" selected={(!post?.status || post?.status === 'publish') && !post?.password}>{t('admin.option.publish', {}, 'Published')}</option>
+                   <option value="hidden" selected={post?.status === 'hidden'}>{t('admin.option.hidden', {}, 'Hidden')}</option>
+                   <option value="password" selected={post?.password && post.password.length > 0}>{t('admin.status.passwordProtected', {}, 'Password protected')}</option>
+                   <option value="private" selected={post?.status === 'private'}>{t('admin.option.private', {}, 'Private')}</option>
+                   <option value="waiting" selected={post?.status === 'waiting'}>{t('admin.option.waiting', {}, 'Pending review')}</option>
+                </select>
+              </p>
+              <p id="post-password" class:list={[{ hidden: !post?.password || post.password.length === 0 }]}>
+                 <label for="protect-pwd" class="sr-only">{t('admin.field.password', {}, 'Password')}</label>
+                <input type="text" name="password" id="protect-pwd" class="text-s"
+                   value={post?.password || ''} size="16" placeholder={t('admin.field.password', {}, 'Password')} autocomplete="off" />
+              </p>
+            </section>
+          )}
+
+          <section class="typecho-post-option allow-option">
+             <label class="typecho-label">{t('admin.field.permissions', {}, 'Permissions')}</label>
+            <ul>
+              <li>
+                <input id="allowComment" name="allowComment" type="checkbox" value="1"
+                  checked={post ? post.allowComment === '1' : !!options.defaultAllowComment} />
+                <label for="allowComment">{t('admin.field.allowComment', {}, 'Allow comments')}</label>
+              </li>
+              <li>
+                <input id="allowPing" name="allowPing" type="checkbox" value="1"
+                  checked={post ? post.allowPing === '1' : !!options.defaultAllowPing} />
+                <label for="allowPing">{t('admin.field.allowPing', {}, 'Allow pings')}</label>
+              </li>
+              <li>
+                <input id="allowFeed" name="allowFeed" type="checkbox" value="1"
+                  checked={post ? post.allowFeed === '1' : !!options.defaultAllowFeed} />
+                <label for="allowFeed">{t('admin.field.allowFeed', {}, 'Include in feeds')}</label>
+              </li>
+            </ul>
+          </section>
+
+          {writePostAdvanceOptionHtml && <Fragment set:html={writePostAdvanceOptionHtml} />}
+        </div>
+
+        <div id="custom-field" class:list={[{ fold: customFields.length === 0 }]}>
+          <label class="typecho-label">
+            <a href="#custom-field-toggle" id="custom-field-toggle">{t('admin.field.customFields', {}, 'Custom fields')}</a>
+          </label>
+          <table id="custom-fields-table">
+            <thead>
+              <tr>
+                <th>{t('editor.fieldName', {}, 'Field name')}</th>
+                <th>{t('admin.field.type', {}, 'Type')}</th>
+                <th>{t('admin.field.value', {}, 'Value')}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {customFields.map((f) => (
+                <tr>
+                  <td><input type="text" name="fieldNames[]" value={f.name} class="text w-100" /></td>
+                  <td>
+                    <select name={`fieldTypes[${f.name}]`} class="field-type-select w-100">
+                      <option value="str" selected={f.type === 'str'}>{t('admin.option.character', {}, 'String')}</option>
+                      <option value="int" selected={f.type === 'int'}>{t('admin.option.integer', {}, 'Integer')}</option>
+                      <option value="float" selected={f.type === 'float'}>{t('admin.option.decimal', {}, 'Decimal')}</option>
+                    </select>
+                  </td>
+                  <td><textarea name={`fieldValues[${f.name}]`} class="text w-100 mono" rows="2">{f.value}</textarea></td>
+                  <td><button type="button" class="btn btn-xs remove-field">{t('admin.action.delete', {}, 'Delete')}</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div class="description">
+            <button type="button" id="add-field-btn" class="btn btn-xs">{t('admin.action.add', {}, 'Add')} {t('editor.fieldName', {}, 'field')}</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-files" class="tab-content hidden">
+        <div id="upload-panel" class="p" data-cid={isEdit ? String(post.cid) : '0'} data-csrf={csrfToken}>
+          <div class="upload-area" draggable="true">
+            <p>{t('editor.uploadDrop', {}, 'Drop files here')}<br />{t('editor.chooseFileUpload', {}, 'or choose a file to upload')}</p>
+            <input type="file" id="file-input" multiple class="hidden" />
+          </div>
+          <ul id="file-list">
+            {attachments.map(att => (
+              <li data-cid={String(att.cid)} data-url={att.url} data-image={att.isImage ? '1' : '0'}>
+                <input type="hidden" name="attachment[]" value={String(att.cid)} />
+                <a class="insert" title={t('editor.insertFile', {}, 'Click to insert file')} href="#">{att.title || t('admin.form.noName', {}, 'Unnamed')}</a>
+                <div class="info">
+                  {formatAttachmentSize(att.size)}
+                  {' '}<a class="delete" href="#" title={t('admin.action.delete', {}, 'Delete')}><i class="i-delete"></i></a>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  </form>
+
+  <Fragment slot="footer">
+    <EditorScript messagesJson={editorMessagesJson} />
+    <script is:inline>
+      (function () {
+        var button = document.getElementById('schedule-now');
+        var input = document.getElementById('schedule-date');
+        if (!button || !input) return;
+        button.addEventListener('click', function () {
+          var zone = input.getAttribute('data-site-timezone');
+          if (!zone) return;
+          try {
+            var parts = new Intl.DateTimeFormat('en-US', {
+              timeZone: zone,
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              hourCycle: 'h23'
+            }).formatToParts(new Date());
+            var values = {};
+            parts.forEach(function (part) {
+              if (part.type !== 'literal') values[part.type] = part.value;
+            });
+            input.value = values.year + '-' + values.month + '-' + values.day + 'T' + values.hour + ':' + values.minute;
+          } catch (error) {
+            console.warn('Unable to resolve the site-local time.', error);
+          }
+        });
+      })();
+    </script>
+    </Fragment>
+</Admin>

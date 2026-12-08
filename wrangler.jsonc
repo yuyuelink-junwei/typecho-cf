@@ -1,0 +1,62 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "typecho-cf",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-08-02",
+  "compatibility_flags": ["nodejs_compat"],
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "typecho-cf-db",
+      "migrations_dir": "drizzle","database_id": "3bdfbe9a-fbd6-4d5d-a902-122d9d2bee46"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "typecho-cf-uploads","preview_bucket_name": "typecho-cf-uploads"
+    }
+  ],
+  // The Queue name may be changed per installation when one Cloudflare account
+  // hosts multiple Typecho-CF instances. Keep producer and consumer names
+  // aligned, and set the same name in the Queue plugin settings (used by the
+  // admin Queue page and drift warnings).
+  "queues": {
+    "producers": [
+      {
+        "binding": "QUEUE",
+        "queue": "typecho-cf-tasks"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "typecho-cf-tasks",
+        "max_batch_size": 100,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "max_concurrency": 1
+      }
+    ]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.01,
+      "persist": true
+    }
+  }
+}

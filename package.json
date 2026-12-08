@@ -1,0 +1,75 @@
+{
+  "name": "typecho-cf",
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "version": "0.1.0",
+  "description": "Typecho blog rewrite with Astro + Cloudflare Workers + D1",
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "D1 database for posts, pages, comments, users, and site options. Tables are created by the `/install` wizard, not by Wrangler migrations."
+      },
+      "BUCKET": {
+        "description": "R2 bucket for uploaded media files (images, attachments)."
+      },
+      "INSTALL_TOKEN": {
+        "description": "Recommended. Protects `/install` so only people with this token can create the first administrator. Generate with `openssl rand -hex 32`. Leave empty only for private tests — anyone who opens `/install` first can become admin."
+      }
+    }
+  },
+  "engines": {
+    "node": "26.x"
+  },
+  "exports": {
+    "./plugin-sdk": "./src/lib/plugin-sdk.ts",
+    "./db": "./src/db/index.ts"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "deploy": "node scripts/ensure-queues.mjs && pnpm run build && pnpm exec wrangler deploy",
+    "deploy:dry-run": "pnpm run build && pnpm exec wrangler deploy --dry-run",
+    "deploy:ci": "pnpm exec wrangler deploy",
+    "ops": "node scripts/ops.mjs",
+    "lint": "eslint \"src/**/*.ts\" \"src/**/*.astro\" \"tests/**/*.ts\" \"scripts/**/*.ts\"",
+    "typecheck": "wrangler types worker-configuration.d.ts && astro sync && tsc --noEmit",
+    "test": "vitest run",
+    "test:astro": "vitest run --config vitest.astro.config.ts",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
+  },
+  "dependencies": {
+    "@astrojs/cloudflare": "^14.4.9",
+    "astro": "^7.4.13",
+    "drizzle-orm": "^0.45.4",
+    "marked": "^18.3.0",
+    "sanitize-html": "^2.18.2",
+    "semver": "^7.8.6",
+    "typecho-plugin-ai": "workspace:*",
+    "typecho-plugin-antispam": "workspace:*",
+    "typecho-plugin-queue": "workspace:*",
+    "typecho-plugin-scribe": "workspace:*",
+    "typecho-plugin-turnstile": "workspace:*",
+    "typecho-plugin-webdav": "workspace:*",
+    "typecho-plugin-wechat-publisher": "workspace:*",
+    "typecho-theme-minimal": "workspace:*",
+    "typecho-theme-paperline": "workspace:*"
+  },
+  "devDependencies": {
+    "@libsql/client": "^0.18.0",
+    "@types/node": "^26.6.11",
+    "@types/sanitize-html": "^2.16.2",
+    "@types/semver": "^7.8.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "drizzle-kit": "^0.31.11",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "eslint-plugin-astro": "^3.2.3",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.169.1"
+  }
+}

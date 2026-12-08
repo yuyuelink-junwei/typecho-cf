@@ -1,0 +1,78 @@
+---
+/**
+ * Default theme — Recursive comment list component
+ *
+ * Renders a flat or nested comment tree using Astro's component recursion.
+ */
+import type { CommentNode, CommentOptions } from '@/lib/theme-props';
+import { formatDate } from '@/lib/content';
+import type { I18n } from '@/lib/i18n';
+
+interface Props {
+  comments: CommentNode[];
+  commentOptions: CommentOptions;
+  gravatarMap: Record<number, string>;
+  permalink: string;
+  i18n: I18n;
+  /** Current nesting depth (0 for roots), matching Typecho's level rules. */
+  depth?: number;
+}
+
+const { comments, commentOptions, gravatarMap, permalink, i18n, depth = 0 } = Astro.props;
+const maxDepth = Math.max(1, Number(commentOptions.maxNestingLevels) || 5);
+// Typecho hides reply links and child lists when threading is disabled, and
+// at levels above max-2.
+const canReply = commentOptions.threaded && commentOptions.allowComment && depth < maxDepth - 1;
+const canNest = commentOptions.threaded && depth < maxDepth - 1;
+---
+{comments.map((node) => (
+  <li class="comment-body" id={`comment-${node.coid}`}>
+    <div class="comment-author">
+      {commentOptions.showAvatar && (
+        <img
+          class="avatar"
+          src={gravatarMap[node.coid] || `https://gravatar.com/avatar/?d=identicon&s=40`}
+          alt={node.author}
+          width="40"
+          height="40"
+        />
+      )}
+      <cite class="fn">
+        {node.url && commentOptions.showUrl ? (
+          <a href={node.url} rel="external nofollow">{node.author}</a>
+        ) : (
+          node.author
+        )}
+      </cite>
+    </div>
+    <div class="comment-meta">
+      <time datetime={new Date(node.created * 1000).toISOString()}>
+        {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
+      </time>
+    </div>
+    <div class="comment-content" set:html={node.text} />
+    {canReply && (
+      <div class="comment-reply">
+        <a href="#respond" data-coid={node.coid} class="comment-reply-link" rel="nofollow"
+          onclick={`return TypechoComment.reply('comment-${node.coid}', ${node.coid})`}>{i18n.t('theme.comments.reply', {}, 'Reply')}</a>
+      </div>
+    )}
+    {node.repliesUrl && (
+      <p><a href={node.repliesUrl}>{i18n.t('theme.comments.allReplies', {}, 'View all replies')}</a></p>
+    )}
+    {canNest && node.children.length > 0 && (
+      <div class="comment-children">
+        <ol class="comment-list">
+          <Astro.self
+            comments={node.children}
+            commentOptions={commentOptions}
+            gravatarMap={gravatarMap}
+            permalink={permalink}
+            i18n={i18n}
+            depth={depth + 1}
+          />
+        </ol>
+      </div>
+    )}
+  </li>
+))}
